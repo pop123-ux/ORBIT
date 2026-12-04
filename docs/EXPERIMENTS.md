@@ -38,6 +38,10 @@ The manuscript uses the following evidence hierarchy:
 
 The historical 355M checkpointed cell is not used as release evidence for the reusable package. In that exploratory run, checkpoint recomputation could update ORBIT's running Q/K statistics more than once per logical training step. The current package suppresses statistic collection during recomputation, which is the safer behavior for downstream users.
 
+## Grouped-query attention
+
+Grouped-query and multi-query attention support was added after the paper. None of the paper's results use it, and no large-scale GQA training run is claimed. It is verified by correctness tests (a float64 reference for the grouped metrics, exact reduction to the canonical metric when every query head has its own key head, exact Muon parity for `orbit_identity`, and statistic collection per shared key head) and exercised on toy models in [`examples/toy_compare.py`](../examples/toy_compare.py) with `--n-kv-head`.
+
 ## Reproduction boundary
 
 The primary 124M experiments did not use gradient checkpointing, so the current package preserves their optimizer geometry while adding engineering hardening around persistent statistics, distributed aggregation, and checkpoint-safe EMA updates.

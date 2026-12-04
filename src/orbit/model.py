@@ -11,6 +11,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
+from orbit.geometry import check_reduction, kv_group_size, qk_metrics, transport_rotation
+
 
 @dataclass
 class OrbitGPTConfig:
@@ -24,6 +26,18 @@ class OrbitGPTConfig:
     rope_base: float = 10_000.0
     stats_beta: float = 0.95
     gradient_checkpointing: bool = False
+    # Grouped-query attention: key/value heads shared by groups of query heads.
+    # None means one key head per query head (ordinary multi-head attention);
+    # 1 is multi-query attention. See orbit.geometry.
+    n_kv_head: int | None = None
+    # How a shared key head pools the metrics of its query heads: "mean" or "sum".
+    kv_group_reduction: str = "mean"
+
+    @property
+    def kv_heads(self) -> int:
+        n_kv_head = self.n_head if self.n_kv_head is None else int(self.n_kv_head)
+        kv_group_size(self.n_head, n_kv_head)
+        return n_kv_head
 
     @property
     def head_dim(self) -> int:
@@ -36,18 +50,27 @@ class OrbitGPTConfig:
 
 
 class RotaryAttention(nn.Module):
-    """Causal MHA with the Q/K statistics consumed by ORBIT."""
+    """Causal multi-head or grouped-query attention with the Q/K statistics consumed by ORBIT.
+
+    With ``n_kv_head < n_head`` each key/value head serves a contiguous group of
+    query heads. Query statistics are kept per query head and key statistics
+    per shared key head; ``orbit.geometry.qk_metrics`` maps between the two.
+    """
 
     def __init__(self, config: OrbitGPTConfig, layer_idx: int) -> None:
         super().__init__()
         self.config = config
         self.layer_idx = layer_idx
         self.n_head = config.n_head
+        self.n_kv_head = config.kv_heads
+        self.kv_group = kv_group_size(self.n_head, self.n_kv_head)
+        self.kv_group_reduction = check_reduction(config.kv_group_reduction)
         self.head_dim = config.head_dim
         self.n_freq = self.head_dim // 2
+        kv_width = self.n_kv_head * self.head_dim
         self.q_proj = nn.Linear(config.n_embd, config.n_embd, bias=config.bias)
-        self.k_proj = nn.Linear(config.n_embd, config.n_embd, bias=config.bias)
-        self.v_proj = nn.Linear(config.n_embd, config.n_embd, bias=config.bias)
+        self.k_proj = nn.Linear(config.n_embd, kv_width, bias=config.bias)
+        self.v_proj = nn.Linear(config.n_embd, kv_width, bias=config.bias)
         self.o_proj = nn.Linear(config.n_embd, config.n_embd, bias=config.bias)
         inv_freq = 1.0 / (
             config.rope_base
@@ -63,7 +86,7 @@ class RotaryAttention(nn.Module):
         )
         self.register_buffer(
             "orbit_k_second_moment",
-            eye.repeat(self.n_head, self.n_freq, 1, 1),
+            eye.repeat(self.n_kv_head, self.n_freq, 1, 1),
             persistent=True,
         )
         self.register_buffer(
@@ -93,17 +116,7 @@ class RotaryAttention(nn.Module):
         opposite-side second moments in the inverse orientation, R(+delta).
         This is the orientation used by the optimizer evaluated in the paper.
         """
-        if delta < 0:
-            raise ValueError("ORBIT deltas are causal distances i-j and must be non-negative")
-        angle = self.inv_freq.float() * float(delta)
-        c, s = angle.cos(), angle.sin()
-        return torch.stack(
-            (
-                torch.stack((c, -s), dim=-1),
-                torch.stack((s, c), dim=-1),
-            ),
-            dim=-2,
-        ).unsqueeze(0)
+        return transport_rotation(self.inv_freq, delta)
 
     @contextmanager
     def suspend_orbit_stat_collection(self):
@@ -119,8 +132,9 @@ class RotaryAttention(nn.Module):
         if not self.collect_orbit_stats or not self.training:
             return
 
+        # q: [batch, n_head, time, head_dim]; k: [batch, n_kv_head, time, head_dim].
         q2 = q.float().view(q.size(0), self.n_head, q.size(2), self.n_freq, 2)
-        k2 = k.float().view(k.size(0), self.n_head, k.size(2), self.n_freq, 2)
+        k2 = k.float().view(k.size(0), self.n_kv_head, k.size(2), self.n_freq, 2)
         q_sum = torch.einsum("bhtfi,bhtfj->hfij", q2, q2)
         k_sum = torch.einsum("bhtfi,bhtfj->hfij", k2, k2)
         count = q_sum.new_tensor(float(max(1, q.size(0) * q.size(2))))
@@ -163,37 +177,33 @@ class RotaryAttention(nn.Module):
 
         This is a deliberate optimizer geometry, not an exact Fisher/Hessian or
         exact pullback of the causal attention score.
+
+        Under grouped-query attention ``M_Q`` has one block per query head (its
+        shared key head's transported moment) and ``M_K`` one per key head (its
+        query group's transported moments, pooled by ``kv_group_reduction``).
         """
-        q_second_moment = self.orbit_q_second_moment.float()
-        k_second_moment = self.orbit_k_second_moment.float()
-
-        if not rotate:
-            mq, mk = k_second_moment.clone(), q_second_moment.clone()
-        else:
-            mq = torch.zeros_like(k_second_moment)
-            mk = torch.zeros_like(q_second_moment)
-            ds = tuple(int(d) for d in deltas)
-            if not ds:
-                ds = (0,)
-            for delta in ds:
-                r = self._optimizer_transport_rotation(delta)
-                rt = r.transpose(-1, -2)
-                mq.add_(r @ k_second_moment @ rt)
-                mk.add_(rt @ q_second_moment @ r)
-            mq.div_(len(ds))
-            mk.div_(len(ds))
-
-        eye = torch.eye(2, device=mq.device, dtype=mq.dtype).view(1, 1, 2, 2)
-        return mq + eps * eye, mk + eps * eye
+        return qk_metrics(
+            self.orbit_q_second_moment,
+            self.orbit_k_second_moment,
+            self.inv_freq,
+            deltas,
+            rotate=rotate,
+            eps=eps,
+            reduction=self.kv_group_reduction,
+        )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         bsz, seqlen, width = x.shape
         q = self.q_proj(x).view(bsz, seqlen, self.n_head, self.head_dim).transpose(1, 2)
-        k = self.k_proj(x).view(bsz, seqlen, self.n_head, self.head_dim).transpose(1, 2)
-        v = self.v_proj(x).view(bsz, seqlen, self.n_head, self.head_dim).transpose(1, 2)
+        k = self.k_proj(x).view(bsz, seqlen, self.n_kv_head, self.head_dim).transpose(1, 2)
+        v = self.v_proj(x).view(bsz, seqlen, self.n_kv_head, self.head_dim).transpose(1, 2)
         self._update_second_moments(q.detach(), k.detach())
         q = self._apply_rope(q)
         k = self._apply_rope(k)
+        if self.kv_group > 1:
+            # Query head h attends with key/value head h // kv_group.
+            k = k.repeat_interleave(self.kv_group, dim=1)
+            v = v.repeat_interleave(self.kv_group, dim=1)
         y = F.scaled_dot_product_attention(
             q,
             k,

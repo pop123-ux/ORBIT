@@ -85,14 +85,33 @@ The adapter also preserves the distinction between the forward RoPE score, which
 The v0.1 generic adapter deliberately targets the geometry actually evaluated in the paper:
 
 - separate `nn.Linear` Q and K projections;
-- ordinary multi-head attention with equal Q/K projection widths;
+- ordinary multi-head attention, or grouped-query / multi-query attention with an explicit `n_kv_head` (see below);
 - even per-head dimension;
 - standard pairwise RoPE frequency layout;
 - Q/K projection outputs shaped `[batch, time, width]`.
 
-It rejects ambiguous GQA/MQA Q/K width mappings instead of silently choosing one. Fused-QKV attention, grouped-query attention, query/key normalization inserted before RoPE, unusual RoPE layouts, recurrent/shared attention modules, or architectures that expose Q/K only after an additional transformation should use a **native integration** or a purpose-built adapter.
+It rejects GQA/MQA width mismatches unless the head mapping is stated with `n_kv_head`, instead of silently guessing one. Fused-QKV attention, query/key normalization inserted before RoPE, unusual RoPE layouts, recurrent/shared attention modules, or architectures that expose Q/K only after an additional transformation should use a **native integration** or a purpose-built adapter.
 
 That restriction is intentional. A function-aware optimizer should not pretend that architectural semantics are interchangeable when they are not.
+
+## Grouped-query and multi-query attention
+
+Most current RoPE models (LLaMA-style) use grouped-query attention: fewer key/value heads than query heads. State the mapping explicitly with `n_kv_head`:
+
+```python
+QKPairSpec(
+    q_proj=attn.q_proj,
+    k_proj=attn.k_proj,
+    n_head=config.num_attention_heads,
+    n_kv_head=config.num_key_value_heads,
+    rope_base=getattr(config, "rope_theta", 10_000.0),
+    kv_group_reduction="mean",
+)
+```
+
+The adapter assumes the contiguous grouping of `repeat_interleave` / Hugging Face `repeat_kv`: query head `h` reads key head `h // (n_head // n_kv_head)`. It then checks that the K projection is exactly `n_kv_head * head_dim` wide and that `n_head` is a multiple of `n_kv_head`. `n_kv_head=1` is multi-query attention. A model that interleaves its groups differently needs a native integration.
+
+Key statistics are collected once per key head from the K projection, and each key head's metric pools the metrics of its query group: `"mean"` by default, or `"sum"` for the total-logit pullback. [`METHOD.md`](METHOD.md#grouped-query-and-multi-query-attention) gives the formulas and the trade-off.
 
 ## Gradient checkpointing
 

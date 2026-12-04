@@ -104,3 +104,95 @@ def test_adapter_rejects_ambiguous_gqa_shape_mapping():
     spec = QKPairSpec(q_proj, k_proj, n_head=2)
     with pytest.raises(ValueError, match="GQA/MQA"):
         spec.validate()
+
+
+class ExternalToyRoGQA(ExternalToyRoPE):
+    """The toy model with grouped-query attention: n_kv_head key/value heads, repeat_kv style."""
+
+    def __init__(self, vocab_size: int = 41, width: int = 16, n_head: int = 4, n_kv_head: int = 2):
+        super().__init__(vocab_size=vocab_size, width=width, n_head=n_head)
+        self.n_kv_head = n_kv_head
+        kv_width = n_kv_head * self.head_dim
+        self.k_proj = nn.Linear(width, kv_width, bias=False)
+        self.v_proj = nn.Linear(width, kv_width, bias=False)
+
+    def forward(self, input_ids: torch.Tensor, labels: torch.Tensor | None = None):
+        x = self.embed(input_ids)
+        bsz, time, _ = x.shape
+        group = self.n_head // self.n_kv_head
+        q = self.q_proj(x).view(bsz, time, self.n_head, self.head_dim).transpose(1, 2)
+        k = self.k_proj(x).view(bsz, time, self.n_kv_head, self.head_dim).transpose(1, 2)
+        v = self.v_proj(x).view(bsz, time, self.n_kv_head, self.head_dim).transpose(1, 2)
+        k = self._rope(k).repeat_interleave(group, dim=1)
+        v = v.repeat_interleave(group, dim=1)
+        y = F.scaled_dot_product_attention(self._rope(q), k, v, is_causal=True)
+        y = y.transpose(1, 2).reshape(bsz, time, self.width)
+        logits = self.lm_head(self.o_proj(y))
+        loss = None
+        if labels is not None:
+            loss = F.cross_entropy(
+                logits[:, :-1].reshape(-1, self.vocab_size), labels[:, 1:].reshape(-1)
+            )
+        return SimpleNamespace(logits=logits, loss=loss)
+
+
+def gqa_spec(base: ExternalToyRoGQA, **overrides) -> QKPairSpec:
+    values = {"n_head": base.n_head, "n_kv_head": base.n_kv_head, "name": "toy.gqa"}
+    values.update(overrides)
+    return QKPairSpec(base.q_proj, base.k_proj, **values)
+
+
+@pytest.mark.parametrize("n_kv_head", [2, 1])
+def test_external_gqa_adapter_collects_per_key_head_statistics_and_trains(n_kv_head):
+    torch.manual_seed(7)
+    base = ExternalToyRoGQA(n_kv_head=n_kv_head)
+    model = OrbitAdapter(base, [gqa_spec(base)])
+    optimizer = Orbit(model, lr=0.01, adamw_lr=1e-3, weight_decay=0.01)
+
+    collector = model.collectors[0]
+    assert collector.orbit_q_second_moment.shape == (4, collector.n_freq, 2, 2)
+    assert collector.orbit_k_second_moment.shape == (n_kv_head, collector.n_freq, 2, 2)
+
+    before = base.k_proj.weight.detach().clone()
+    x = torch.randint(0, base.vocab_size, (3, 12))
+    loss = model(x, labels=x).loss
+    loss.backward()
+    optimizer.step()
+    optimizer.zero_grad(set_to_none=True)
+
+    assert torch.isfinite(loss)
+    assert int(collector.orbit_stats_seen) == 1
+    assert not torch.equal(base.k_proj.weight, before)
+    mq, mk = collector.orbit_metrics()
+    assert mq.shape[0] == 4 and mk.shape[0] == n_kv_head
+
+
+def test_gqa_adapter_statistics_survive_state_dict_roundtrip():
+    torch.manual_seed(9)
+    base = ExternalToyRoGQA()
+    model = OrbitAdapter(base, [gqa_spec(base)])
+    Orbit(model, lr=0.01, adamw_lr=1e-3)
+    x = torch.randint(0, base.vocab_size, (2, 9))
+    model(x, labels=x)
+    state = model.state_dict()
+    assert state["collectors.0.orbit_k_second_moment"].shape[0] == base.n_kv_head
+
+    restored_base = ExternalToyRoGQA()
+    restored = OrbitAdapter(restored_base, [gqa_spec(restored_base)])
+    restored.load_state_dict(state)
+    assert torch.equal(
+        restored.collectors[0].orbit_k_second_moment, model.collectors[0].orbit_k_second_moment
+    )
+    assert torch.equal(
+        restored.collectors[0].orbit_q_second_moment, model.collectors[0].orbit_q_second_moment
+    )
+
+
+def test_gqa_adapter_rejects_inconsistent_explicit_mappings():
+    base = ExternalToyRoGQA()
+    with pytest.raises(ValueError, match="does not match"):
+        gqa_spec(base, n_kv_head=1).validate()
+    with pytest.raises(ValueError, match="multiple of n_kv_head"):
+        gqa_spec(base, n_kv_head=3).validate()
+    with pytest.raises(ValueError, match="kv_group_reduction"):
+        gqa_spec(base, kv_group_reduction="max").validate()
