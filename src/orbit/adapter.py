@@ -8,16 +8,24 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 
+from orbit.geometry import check_reduction, kv_group_size, qk_metrics, transport_rotation
+
 
 @dataclass(frozen=True)
 class QKPairSpec:
     """Describe one RoPE query/key projection pair in an external model.
 
-    The first adapter release intentionally targets the same attention geometry
-    evaluated in the paper: separate Q/K linear projections with equal output
-    width, ordinary multi-head attention, and an even per-head dimension.
-    Architectures such as GQA/MQA need an explicit head-mapping rule rather
-    than a shape-only guess and should use a native integration for now.
+    Separate Q/K linear projections with an even per-head dimension, in
+    ordinary multi-head attention or in grouped-query / multi-query attention.
+
+    For GQA/MQA the head mapping is stated, never guessed from shapes: pass
+    ``n_kv_head``, the number of key heads. Each key head then serves the
+    contiguous group of ``n_head // n_kv_head`` query heads that
+    ``repeat_interleave`` (Hugging Face ``repeat_kv``) gives it: query head
+    ``h`` reads key head ``h // group``. ``kv_group_reduction`` says how a key
+    head pools its group's metrics (``"mean"`` or ``"sum"``, see
+    ``orbit.geometry``). Models that interleave groups differently need a
+    native integration.
     """
 
     q_proj: nn.Linear
@@ -26,22 +34,35 @@ class QKPairSpec:
     rope_base: float = 10_000.0
     stats_beta: float = 0.95
     name: str = ""
+    n_kv_head: int | None = None
+    kv_group_reduction: str = "mean"
+
+    @property
+    def kv_heads(self) -> int:
+        return self.n_head if self.n_kv_head is None else int(self.n_kv_head)
 
     def validate(self) -> None:
         if not isinstance(self.q_proj, nn.Linear) or not isinstance(self.k_proj, nn.Linear):
             raise TypeError("QKPairSpec currently requires nn.Linear q_proj and k_proj modules")
         if self.n_head <= 0:
             raise ValueError("n_head must be positive")
-        if self.q_proj.out_features != self.k_proj.out_features:
-            raise ValueError(
-                "Q/K projection widths differ. The generic adapter currently targets MHA; "
-                "GQA/MQA require an explicit head-mapping integration."
-            )
         if self.q_proj.out_features % self.n_head:
-            raise ValueError("Q/K output width must be divisible by n_head")
+            raise ValueError("Q output width must be divisible by n_head")
         head_dim = self.q_proj.out_features // self.n_head
         if head_dim % 2:
             raise ValueError("RoPE head_dim must be even")
+        if self.n_kv_head is None and self.q_proj.out_features != self.k_proj.out_features:
+            raise ValueError(
+                "Q/K projection widths differ, which looks like GQA/MQA. ORBIT will not guess "
+                "the head mapping from shapes: pass n_kv_head (the number of key heads)."
+            )
+        kv_group_size(self.n_head, self.kv_heads)
+        check_reduction(self.kv_group_reduction)
+        if self.k_proj.out_features != self.kv_heads * head_dim:
+            raise ValueError(
+                f"K output width {self.k_proj.out_features} does not match "
+                f"n_kv_head ({self.kv_heads}) x head_dim ({head_dim})"
+            )
 
 
 class _HookedQKStatistics(nn.Module):
@@ -51,6 +72,9 @@ class _HookedQKStatistics(nn.Module):
         super().__init__()
         spec.validate()
         self.n_head = int(spec.n_head)
+        self.n_kv_head = spec.kv_heads
+        self.kv_group = kv_group_size(self.n_head, self.n_kv_head)
+        self.kv_group_reduction = spec.kv_group_reduction
         self.head_dim = spec.q_proj.out_features // self.n_head
         self.n_freq = self.head_dim // 2
         self.stats_beta = float(spec.stats_beta)
@@ -74,7 +98,7 @@ class _HookedQKStatistics(nn.Module):
         )
         self.register_buffer(
             "orbit_k_second_moment",
-            eye.repeat(self.n_head, self.n_freq, 1, 1),
+            eye.repeat(self.n_kv_head, self.n_freq, 1, 1),
             persistent=True,
         )
         self.register_buffer("orbit_stats_seen", torch.zeros((), dtype=torch.long), persistent=True)
@@ -105,7 +129,8 @@ class _HookedQKStatistics(nn.Module):
                 "ORBIT adapter expects Q/K projection outputs shaped [batch, time, width]; "
                 "use a native integration for a different projection layout"
             )
-        if output.size(-1) != self.n_head * self.head_dim:
+        heads = self.n_head if which == "q" else self.n_kv_head
+        if output.size(-1) != heads * self.head_dim:
             raise ValueError("Q/K projection output width changed after adapter construction")
         if which == "q":
             self._pending_q = output.detach()
@@ -122,7 +147,7 @@ class _HookedQKStatistics(nn.Module):
         if q.shape[:2] != k.shape[:2]:
             raise ValueError("Q/K adapter projections must share batch and sequence dimensions")
         q2 = q.float().view(q.size(0), q.size(1), self.n_head, self.n_freq, 2)
-        k2 = k.float().view(k.size(0), k.size(1), self.n_head, self.n_freq, 2)
+        k2 = k.float().view(k.size(0), k.size(1), self.n_kv_head, self.n_freq, 2)
         q_sum = torch.einsum("bthfi,bthfj->hfij", q2, q2)
         k_sum = torch.einsum("bthfi,bthfj->hfij", k2, k2)
         count = q_sum.new_tensor(float(max(1, q.size(0) * q.size(1))))
@@ -141,17 +166,7 @@ class _HookedQKStatistics(nn.Module):
         self.orbit_stats_seen.add_(1)
 
     def _optimizer_transport_rotation(self, delta: int) -> torch.Tensor:
-        if delta < 0:
-            raise ValueError("ORBIT deltas are causal distances i-j and must be non-negative")
-        angle = self.inv_freq.float() * float(delta)
-        c, s = angle.cos(), angle.sin()
-        return torch.stack(
-            (
-                torch.stack((c, -s), dim=-1),
-                torch.stack((s, c), dim=-1),
-            ),
-            dim=-2,
-        ).unsqueeze(0)
+        return transport_rotation(self.inv_freq, delta)
 
     @torch.no_grad()
     def orbit_metrics(
@@ -161,23 +176,15 @@ class _HookedQKStatistics(nn.Module):
         rotate: bool = True,
         eps: float = 1e-5,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        q_second_moment = self.orbit_q_second_moment.float()
-        k_second_moment = self.orbit_k_second_moment.float()
-        if not rotate:
-            mq, mk = k_second_moment.clone(), q_second_moment.clone()
-        else:
-            mq = torch.zeros_like(k_second_moment)
-            mk = torch.zeros_like(q_second_moment)
-            ds = tuple(int(d) for d in deltas) or (0,)
-            for delta in ds:
-                r = self._optimizer_transport_rotation(delta)
-                rt = r.transpose(-1, -2)
-                mq.add_(r @ k_second_moment @ rt)
-                mk.add_(rt @ q_second_moment @ r)
-            mq.div_(len(ds))
-            mk.div_(len(ds))
-        eye = torch.eye(2, device=mq.device, dtype=mq.dtype).view(1, 1, 2, 2)
-        return mq + eps * eye, mk + eps * eye
+        return qk_metrics(
+            self.orbit_q_second_moment,
+            self.orbit_k_second_moment,
+            self.inv_freq,
+            deltas,
+            rotate=rotate,
+            eps=eps,
+            reduction=self.kv_group_reduction,
+        )
 
     @contextmanager
     def suspend_orbit_stat_collection(self):

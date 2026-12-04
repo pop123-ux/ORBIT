@@ -86,6 +86,62 @@ S_t
 
 with the first observation used directly.
 
+## Grouped-query and multi-query attention
+
+The canonical method above pairs every query head with its own key head. In grouped-query attention (GQA) the model has $H$ query heads but only $H_K$ key heads, $H = gH_K$, and query head $h$ attends with the shared key head
+
+```math
+\kappa(h)=\left\lfloor h/g \right\rfloor,
+```
+
+the contiguous grouping produced by `repeat_interleave` (Hugging Face `repeat_kv`). Multi-query attention (MQA) is the case $H_K=1$. The forward score of query head $h$ is $q_{h,i,f}^\top R_f(-\Delta)k_{\kappa(h),j,f}$, so the one-to-one pairing the metrics assume no longer holds: one key head now feeds $g$ query heads' logits.
+
+ORBIT keeps query second moments per query head and key second moments per **key** head,
+
+```math
+S_{Q,h,f}=\mathbb E[q_{h,f}q_{h,f}^\top],
+\qquad
+S_{K,m,f}=\mathbb E[k_{m,f}k_{m,f}^\top],
+\qquad
+m\in\{0,\dots,H_K-1\},
+```
+
+and follows which logits each projection feeds.
+
+**Query side.** Query head $h$ only meets its shared key head, so it uses that key head's transported moment:
+
+```math
+M_{Q,h,f}
+=
+\mathbb E_\Delta
+\left[
+R_f(+\Delta)S_{K,\kappa(h),f}R_f(+\Delta)^\top
+\right].
+```
+
+**Key side.** Key head $m$ is read by every query head of its group $\mathcal G_m=\{h:\kappa(h)=m\}$, so its metric pools their transported moments:
+
+```math
+M^{\mathrm{mean}}_{K,m,f}
+=
+\frac1g\sum_{h\in\mathcal G_m}
+\mathbb E_\Delta
+\left[
+R_f(+\Delta)^\top S_{Q,h,f}R_f(+\Delta)
+\right],
+\qquad
+M^{\mathrm{sum}}_{K,m,f}=g\,M^{\mathrm{mean}}_{K,m,f}.
+```
+
+The pooling is a design choice the canonical method does not fix, and the package exposes it as `kv_group_reduction`:
+
+- `"mean"` (default) keeps each key metric on the scale of one query head, so the Q/K split of the jointly restored update budget matches MHA;
+- `"sum"` is the total-logit pullback over the group. It is $g$ times larger, which after the inverse power $M^{-p/2}$ shrinks key updates by $g^{-p/2}$ relative to query updates before the joint restoration.
+
+With $g=1$ both choices reduce **exactly** to the canonical metric, and the package tests this bit for bit. The inverse power, the $10^{-5}I$ regularization, the condition cap and the joint Frobenius restoration are unchanged; only the head blocks of $U_K$ change in number, from $H$ to $H_K$.
+
+No large-scale GQA training run is claimed: the GQA extension is verified for correctness (float64 reference, exact MHA reduction, exact Muon parity for the identity variant, statistic collection per shared key head) and exercised on toy models, not benchmarked.
+
 ## Inverse-square-root preconditioning
 
 Let $U_Q,U_K$ be the Muon candidate updates. ORBIT acts on each two-row RoPE pair:

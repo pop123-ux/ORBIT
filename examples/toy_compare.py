@@ -2,6 +2,10 @@
 
 The script exists to make the optimizer APIs easy to exercise. It is not a
 paper benchmark, tuning procedure, or reproduction of reported results.
+
+``--n-kv-head`` runs the same comparison under grouped-query attention (4 query
+heads sharing that many key/value heads; 1 is multi-query attention), and
+``--kv-group-reduction`` picks how ORBIT pools a shared key head's metric.
 """
 
 from __future__ import annotations
@@ -22,15 +26,18 @@ LRS = {
 }
 
 
-def tiny_model() -> OrbitGPT:
+def tiny_model(n_kv_head: int | None = None, kv_group_reduction: str = "mean") -> OrbitGPT:
     return OrbitGPT(
         OrbitGPTConfig(
             vocab_size=64,
             block_size=8,
             n_layer=1,
-            n_head=2,
+            # Grouped-query runs need more query heads than key heads.
+            n_head=2 if n_kv_head is None else 4,
             n_embd=16,
             dropout=0.0,
+            n_kv_head=n_kv_head,
+            kv_group_reduction=kv_group_reduction,
         )
     )
 
@@ -47,8 +54,13 @@ def make_optimizer(name: str, model: OrbitGPT):
     )
 
 
-def run(name: str, state: dict[str, torch.Tensor], batches: list[torch.Tensor]) -> tuple[float, float]:
-    model = tiny_model()
+def run(
+    name: str,
+    state: dict[str, torch.Tensor],
+    batches: list[torch.Tensor],
+    model_options: dict,
+) -> tuple[float, float]:
+    model = tiny_model(**model_options)
     model.load_state_dict(state)
     optimizer = make_optimizer(name, model)
 
@@ -66,19 +78,31 @@ def run(name: str, state: dict[str, torch.Tensor], batches: list[torch.Tensor]) 
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--steps", type=int, default=10)
+    parser.add_argument(
+        "--n-kv-head", type=int, choices=(1, 2, 4), default=None,
+        help="grouped-query attention: key/value heads shared by 4 query heads",
+    )
+    parser.add_argument("--kv-group-reduction", choices=("mean", "sum"), default="mean")
     args = parser.parse_args()
     if args.steps < 1:
         raise SystemExit("--steps must be at least 1")
+    model_options = {"n_kv_head": args.n_kv_head, "kv_group_reduction": args.kv_group_reduction}
 
     torch.manual_seed(7)
-    reference = tiny_model()
+    reference = tiny_model(**model_options)
     state = {key: value.detach().clone() for key, value in reference.state_dict().items()}
     generator = torch.Generator().manual_seed(23)
     batches = [torch.randint(0, 64, (2, 8), generator=generator) for _ in range(args.steps)]
 
-    print("toy synthetic run (not paper reproduction)")
+    attention = (
+        "multi-head attention"
+        if args.n_kv_head is None
+        else f"grouped-query attention, 4 query heads / {args.n_kv_head} "
+        f"key head{'s' if args.n_kv_head != 1 else ''}"
+    )
+    print(f"toy synthetic run (not paper reproduction), {attention}")
     for name in LRS:
-        initial, final = run(name, state, batches)
+        initial, final = run(name, state, batches, model_options)
         print(f"{name:8s} initial={initial:.4f} final={final:.4f}")
 
 

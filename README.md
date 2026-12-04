@@ -150,7 +150,7 @@ model = OrbitAdapter(base_model, pairs).to(device)
 optimizer = Orbit(model, lr=0.02, adamw_lr=3e-4, weight_decay=0.05)
 ```
 
-The v0.1 generic adapter targets separate Q/K linear projections with ordinary multi-head attention, matching the architecture evaluated in the paper. GQA/MQA, fused QKV, unusual RoPE layouts, QK normalization, or other architecture-specific transformations should use a native integration or purpose-built adapter instead of a shape-only approximation. This explicit boundary is deliberate: extending function-aware optimization requires encoding the computation a parameter actually performs.
+The generic adapter targets separate Q/K linear projections with ordinary multi-head attention, matching the architecture evaluated in the paper, and grouped-query / multi-query attention when the head mapping is stated with `n_kv_head` (see [`docs/ADAPTERS.md`](docs/ADAPTERS.md#grouped-query-and-multi-query-attention)). Fused QKV, unusual RoPE layouts, QK normalization, or other architecture-specific transformations should use a native integration or purpose-built adapter instead of a shape-only approximation. This explicit boundary is deliberate: extending function-aware optimization requires encoding the computation a parameter actually performs.
 
 See [`docs/ADAPTERS.md`](docs/ADAPTERS.md) for the integration contract, checkpointing notes, and research-extension guidance.
 
@@ -219,7 +219,8 @@ The regression suite fixes the implementation choices that are easy to make ambi
 - DDP ranks aggregate sufficient statistics before the EMA;
 - second-moment state survives checkpoint/resume;
 - ordinary PyTorch LR schedulers scale the matrix and auxiliary paths together;
-- the external-model adapter is tested for statistic collection, training, persistence, parameter routing, and rejection of ambiguous GQA/MQA mappings;
+- the external-model adapter is tested for statistic collection, training, persistence, parameter routing, explicit GQA/MQA head mappings, and rejection of ambiguous ones;
+- grouped-query attention is tested against a float64 reference, for exact reduction to the canonical metric, and for exact Muon parity of the identity variant;
 - diagnostic host synchronization is deferred until `diagnostics()` is requested.
 
 The checkpoint/DDP/state handling above is engineering hardening for reuse. It preserves the paper-trained $R(+\Delta)$ optimizer geometry while making the package safer for longer or distributed runs.

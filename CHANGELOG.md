@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- grouped-query and multi-query attention (`OrbitGPTConfig(n_kv_head=...)`, `QKPairSpec(n_kv_head=...)`): query statistics per query head, key statistics per shared key head, and a key metric that pools its query group (`kv_group_reduction="mean"` or `"sum"`);
+- `orbit.geometry`: one implementation of the `R(+Delta)` transport and the Q/K metrics shared by the reference model and the adapter;
+- tests: float64 reference for grouped metrics, exact reduction to the canonical metric for one key head per query head, Muon parity under GQA/MQA, GQA adapter training and state round trips.
+
 ## 0.1.0
 
 Initial ORBIT research release candidate.

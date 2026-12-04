@@ -224,9 +224,11 @@ class Orbit(torch.optim.Optimizer):
             condition_cap=self.metric_condition_cap,
         )
         h = pair["module"].n_head
+        # Grouped-query attention: K has one row block per shared key head.
+        hk = getattr(pair["module"], "n_kv_head", h)
         f = pair["module"].n_freq
         qv = q_update.float().view(h, f, 2, -1)
-        kv = k_update.float().view(h, f, 2, -1)
+        kv = k_update.float().view(hk, f, 2, -1)
         before = torch.sqrt(qv.square().sum() + kv.square().sum()).clamp_min(1e-12)
         qv = torch.einsum("hfab,hfbi->hfai", tq, qv)
         kv = torch.einsum("hfab,hfbi->hfai", tk, kv)

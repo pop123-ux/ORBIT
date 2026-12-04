@@ -278,3 +278,226 @@ def test_distributed_ddp_equivalent_sync_keeps_orbit_state_and_weights_identical
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
     mp.spawn(_ddp_worker, args=(2, port), nprocs=2, join=True)
+
+
+# ---------------------------------------------------------------------------
+# Grouped-query and multi-query attention (orbit.geometry)
+# ---------------------------------------------------------------------------
+
+
+def _random_spd(n: int, freq: int, *, seed: int, dtype=torch.float32) -> torch.Tensor:
+    generator = torch.Generator().manual_seed(seed)
+    a = torch.randn(n, freq, 2, 2, generator=generator, dtype=torch.float64)
+    return (a @ a.transpose(-1, -2) + 0.1 * torch.eye(2, dtype=torch.float64)).to(dtype)
+
+
+def _legacy_mha_metrics(q_moment, k_moment, inv_freq, deltas, eps):
+    """The single-pair metric exactly as ORBIT computed it before GQA support."""
+    mq = torch.zeros_like(k_moment)
+    mk = torch.zeros_like(q_moment)
+    for delta in deltas:
+        angle = inv_freq.float() * float(delta)
+        c, s = angle.cos(), angle.sin()
+        r = torch.stack(
+            (torch.stack((c, -s), dim=-1), torch.stack((s, c), dim=-1)), dim=-2
+        ).unsqueeze(0)
+        rt = r.transpose(-1, -2)
+        mq.add_(r @ k_moment @ rt)
+        mk.add_(rt @ q_moment @ r)
+    mq.div_(len(deltas))
+    mk.div_(len(deltas))
+    eye = torch.eye(2, dtype=mq.dtype).view(1, 1, 2, 2)
+    return mq + eps * eye, mk + eps * eye
+
+
+@pytest.mark.parametrize("reduction", ["mean", "sum"])
+def test_gqa_group_size_one_reduces_exactly_to_the_mha_metric(reduction):
+    from orbit.geometry import qk_metrics
+
+    attn = RotaryAttention(tiny_config(n_head=2, n_kv_head=2), layer_idx=0)
+    q_moment = _random_spd(2, attn.n_freq, seed=1)
+    k_moment = _random_spd(2, attn.n_freq, seed=2)
+    deltas = (1, 2, 4, 8)
+    got = qk_metrics(q_moment, k_moment, attn.inv_freq, deltas, eps=1e-5, reduction=reduction)
+    want = _legacy_mha_metrics(q_moment, k_moment, attn.inv_freq, deltas, 1e-5)
+    assert torch.equal(got[0], want[0])
+    assert torch.equal(got[1], want[1])
+
+
+@pytest.mark.parametrize("n_head,n_kv_head", [(4, 2), (6, 3), (4, 1)])
+@pytest.mark.parametrize("reduction", ["mean", "sum"])
+def test_gqa_metrics_match_float64_reference(n_head, n_kv_head, reduction):
+    from orbit.geometry import qk_metrics, transport_rotation
+
+    freq = 3
+    inv_freq = 1.0 / (10_000.0 ** (torch.arange(0, 2 * freq, 2, dtype=torch.float32) / (2 * freq)))
+    q_moment = _random_spd(n_head, freq, seed=11)
+    k_moment = _random_spd(n_kv_head, freq, seed=12)
+    deltas = (1, 3, 16)
+    mq, mk = qk_metrics(q_moment, k_moment, inv_freq, deltas, eps=0.0, reduction=reduction)
+    assert mq.shape == (n_head, freq, 2, 2)
+    assert mk.shape == (n_kv_head, freq, 2, 2)
+
+    group = n_head // n_kv_head
+    q64, k64 = q_moment.double(), k_moment.double()
+    rotations = [transport_rotation(inv_freq, d).double()[0] for d in deltas]
+    for h in range(n_head):
+        expected = sum(r @ k64[h // group] @ r.transpose(-1, -2) for r in rotations) / len(deltas)
+        assert torch.allclose(mq[h].double(), expected, atol=1e-5, rtol=1e-5)
+    for j in range(n_kv_head):
+        per_head = [
+            sum(r.transpose(-1, -2) @ q64[h] @ r for r in rotations) / len(deltas)
+            for h in range(j * group, (j + 1) * group)
+        ]
+        expected = sum(per_head) / (group if reduction == "mean" else 1)
+        assert torch.allclose(mk[j].double(), expected, atol=1e-5, rtol=1e-5)
+
+
+def test_gqa_shared_key_head_uses_the_optimizer_transport_orientation():
+    attn = RotaryAttention(tiny_config(n_head=4, n_kv_head=2, n_embd=8), layer_idx=0)
+    k_moment = torch.tensor([[4.0, 1.3], [1.3, 0.7]])
+    q_moments = [
+        torch.tensor([[1.1, -0.6], [-0.6, 3.2]]),
+        torch.tensor([[2.0, 0.4], [0.4, 0.5]]),
+    ]
+    with torch.no_grad():
+        attn.orbit_k_second_moment[0, 0].copy_(k_moment)
+        attn.orbit_q_second_moment[0, 0].copy_(q_moments[0])
+        attn.orbit_q_second_moment[1, 0].copy_(q_moments[1])
+
+    r_opt = attn._optimizer_transport_rotation(8)[0, 0]
+    mq, mk = attn.orbit_metrics((8,), rotate=True, eps=0.0)
+    # Both query heads of key head 0 see that key head through R(+delta).
+    for h in (0, 1):
+        assert torch.allclose(mq[h, 0], r_opt @ k_moment @ r_opt.T, atol=1e-6, rtol=1e-6)
+    # Key head 0 pools its two query heads, each transported by R(+delta)^T.
+    pooled = sum(r_opt.T @ m @ r_opt for m in q_moments) / 2
+    assert torch.allclose(mk[0, 0], pooled, atol=1e-6, rtol=1e-6)
+
+    with pytest.raises(ValueError, match="causal distances"):
+        attn.orbit_metrics((-1,), rotate=True)
+
+
+def test_gqa_statistics_are_collected_per_shared_key_head():
+    config = tiny_config(n_head=4, n_kv_head=2)
+    model = OrbitGPT(config)
+    Orbit(model, lr=0.01, adamw_lr=1e-3)
+    attn = model.blocks[0].attn
+    assert attn.orbit_q_second_moment.shape == (4, attn.n_freq, 2, 2)
+    assert attn.orbit_k_second_moment.shape == (2, attn.n_freq, 2, 2)
+    assert attn.k_proj.weight.shape == (2 * attn.head_dim, config.n_embd)
+
+    x = torch.randint(0, config.vocab_size, (3, 10))
+    model(x, labels=x)
+    with torch.no_grad():
+        hidden = model.blocks[0].ln1(model.wte(x))
+        k = attn.k_proj(hidden).view(3, 10, 2, attn.n_freq, 2).float()
+        expected = torch.einsum("bthfi,bthfj->hfij", k, k) / (3 * 10)
+    # The first update replaces the identity prior outright.
+    assert int(attn.orbit_stats_seen) == 1
+    assert torch.allclose(attn.orbit_k_second_moment, expected, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize("n_kv_head", [2, 1])
+def test_gqa_identity_variant_matches_muon_exactly(n_kv_head):
+    config = tiny_config(bias=False, n_head=4, n_kv_head=n_kv_head)
+    torch.manual_seed(41)
+    orbit_model = OrbitGPT(config)
+    muon_model = OrbitGPT(config)
+    muon_model.load_state_dict(orbit_model.state_dict())
+    orbit_opt = Orbit(orbit_model, variant="orbit_identity", lr=0.01, adamw_lr=1e-3)
+    muon_opt = Muon(muon_model, lr=0.01, adamw_lr=1e-3)
+
+    generator = torch.Generator().manual_seed(43)
+    for _ in range(4):
+        x = torch.randint(0, config.vocab_size, (2, 12), generator=generator)
+        orbit_loss = orbit_model(x, labels=x).loss
+        muon_loss = muon_model(x, labels=x).loss
+        assert torch.equal(orbit_loss, muon_loss)
+        orbit_loss.backward()
+        muon_loss.backward()
+        orbit_opt.step()
+        muon_opt.step()
+        orbit_opt.zero_grad(set_to_none=True)
+        muon_opt.zero_grad(set_to_none=True)
+    for orbit_param, muon_param in zip(orbit_model.parameters(), muon_model.parameters()):
+        assert torch.equal(orbit_param, muon_param)
+
+
+def test_gqa_with_one_key_head_per_query_head_trains_exactly_like_mha():
+    torch.manual_seed(47)
+    mha = OrbitGPT(tiny_config(n_head=2))
+    gqa = OrbitGPT(tiny_config(n_head=2, n_kv_head=2))
+    gqa.load_state_dict(mha.state_dict())
+    opt_mha = Orbit(mha, lr=0.01, adamw_lr=1e-3)
+    opt_gqa = Orbit(gqa, lr=0.01, adamw_lr=1e-3)
+    generator = torch.Generator().manual_seed(53)
+    for _ in range(3):
+        x = torch.randint(0, 67, (2, 12), generator=generator)
+        for model, opt in ((mha, opt_mha), (gqa, opt_gqa)):
+            model(x, labels=x).loss.backward()
+            opt.step()
+            opt.zero_grad(set_to_none=True)
+    for a, b in zip(mha.parameters(), gqa.parameters()):
+        assert torch.equal(a, b)
+
+
+@pytest.mark.parametrize("n_kv_head,reduction", [(2, "mean"), (2, "sum"), (1, "mean")])
+def test_gqa_orbit_step_keeps_the_joint_budget_and_trains(n_kv_head, reduction):
+    torch.manual_seed(59)
+    config = tiny_config(n_head=4, n_kv_head=n_kv_head, kv_group_reduction=reduction)
+    model = OrbitGPT(config)
+    optimizer = Orbit(model, lr=0.01, adamw_lr=1e-3)
+    pair = model.orbit_qk_pairs()[0]
+    x = torch.randint(0, config.vocab_size, (2, 12))
+    model(x, labels=x)  # collect statistics once
+
+    q_update = torch.randn_like(pair["q"])
+    k_update = torch.randn_like(pair["k"])
+    before = q_update.square().sum() + k_update.square().sum()
+    q_after, k_after = optimizer._precondition_pair(pair, q_update, k_update)
+    after = q_after.square().sum() + k_after.square().sum()
+    assert torch.allclose(after, before, rtol=1e-4)
+    assert not torch.allclose(k_after, k_update)
+
+    before_k = pair["k"].detach().clone()
+    for _ in range(3):
+        loss = model(x, labels=x).loss
+        assert torch.isfinite(loss)
+        loss.backward()
+        optimizer.step()
+        optimizer.zero_grad(set_to_none=True)
+    assert not torch.equal(pair["k"], before_k)
+    assert optimizer.diagnostics()["joint_restore"] > 0.0
+
+
+def test_gqa_sum_pooling_scales_key_metric_by_group_size():
+    from orbit.geometry import qk_metrics
+
+    inv_freq = torch.tensor([1.0, 0.1])
+    q_moment = _random_spd(4, 2, seed=61)
+    k_moment = _random_spd(2, 2, seed=62)
+    _, mk_mean = qk_metrics(q_moment, k_moment, inv_freq, (1, 4), eps=0.0, reduction="mean")
+    _, mk_sum = qk_metrics(q_moment, k_moment, inv_freq, (1, 4), eps=0.0, reduction="sum")
+    assert torch.allclose(mk_sum, 2.0 * mk_mean, atol=1e-6, rtol=1e-6)
+
+
+def test_gqa_config_rejects_an_uneven_grouping_and_unknown_reduction():
+    with pytest.raises(ValueError, match="multiple of n_kv_head"):
+        RotaryAttention(tiny_config(n_head=4, n_kv_head=3), layer_idx=0)
+    with pytest.raises(ValueError, match="kv_group_reduction"):
+        RotaryAttention(tiny_config(n_head=4, n_kv_head=2, kv_group_reduction="max"), layer_idx=0)
+
+
+def test_gqa_statistics_roundtrip_in_model_state_dict():
+    config = tiny_config(n_head=4, n_kv_head=2)
+    model = OrbitGPT(config)
+    Orbit(model, lr=0.01, adamw_lr=1e-3)
+    x = torch.randint(0, config.vocab_size, (2, 12))
+    model(x, labels=x)
+    restored = OrbitGPT(config)
+    restored.load_state_dict(model.state_dict())
+    assert torch.equal(
+        restored.blocks[0].attn.orbit_k_second_moment,
+        model.blocks[0].attn.orbit_k_second_moment,
+    )

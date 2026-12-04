@@ -6,7 +6,8 @@ This document covers the ORBIT-specific model/optimizer interface and state.
 
 | File | Responsibility |
 | --- | --- |
-| `src/orbit/model.py` | reference RoPE attention, Q/K second-moment state, optimizer-side rotary metric construction |
+| `src/orbit/geometry.py` | optimizer-side `R(+Delta)` transport and the Q/K metrics for MHA and grouped-query attention |
+| `src/orbit/model.py` | reference RoPE attention (MHA, GQA, MQA), Q/K second-moment state |
 | `src/orbit/adapter.py` | explicit bridge from compatible external RoPE models to ORBIT's Q/K metric contract |
 | `src/orbit/optimizer.py` | Muon candidate, analytic $2\times2$ inverse metric, Q/K preconditioning |
 | `src/orbit/baselines.py` | matched Muon control used by repository tests |
@@ -80,11 +81,17 @@ Each attention layer or adapter collector stores
 
 ```text
 orbit_q_second_moment  [n_head, n_freq, 2, 2]
-orbit_k_second_moment  [n_head, n_freq, 2, 2]
+orbit_k_second_moment  [n_kv_head, n_freq, 2, 2]
 orbit_stats_seen       scalar
 ```
 
-These are persistent buffers.
+These are persistent buffers. With ordinary multi-head attention `n_kv_head == n_head`, so checkpoints from before grouped-query support load unchanged.
+
+### Grouped-query attention
+
+`OrbitGPTConfig(n_kv_head=...)` (or `QKPairSpec(n_kv_head=...)` for an external model) gives each key/value head a contiguous group of `n_head // n_kv_head` query heads. The key and value projections are `n_kv_head * head_dim` wide, and the forward pass repeats them across their group before attention. Key statistics are accumulated once per shared key head, from the key projection itself rather than from its repeated copies.
+
+`orbit.geometry.qk_metrics` then builds one query metric per query head (from its shared key head) and one key metric per key head (pooling its query group by `kv_group_reduction`, see [`METHOD.md`](METHOD.md#grouped-query-and-multi-query-attention)). `Orbit._precondition_pair` reshapes the K candidate to `[n_kv_head, frequency, 2, input_dimension]` accordingly; nothing else in the update path changes.
 
 ### Gradient checkpointing
 
@@ -103,7 +110,7 @@ This is engineering hardening for downstream use. The primary 124M paper experim
 1. requests $M_Q,M_K$ from the attention module or adapter collector;
 2. optionally diagonalizes them for `orbit_diag`;
 3. computes $M^{-p/2}$ with `inverse_metric_power`;
-4. reshapes each candidate to `[head, frequency, 2, input_dimension]`;
+4. reshapes each candidate to `[head, frequency, 2, input_dimension]` (query heads for Q, key heads for K);
 5. left-multiplies each two-row RoPE pair by the local transform;
 6. applies one shared Q/K Frobenius restoration factor.
 
