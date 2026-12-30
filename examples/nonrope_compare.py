@@ -18,8 +18,8 @@ import statistics
 import time
 
 import torch
-from torch import nn
 import torch.nn.functional as F
+from torch import nn
 
 from orbit import Orbit, OrbitAdapter, QKPairSpec
 from orbit.baselines import Muon
