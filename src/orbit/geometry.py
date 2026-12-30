@@ -75,7 +75,7 @@ def transport_rotation(inv_freq: torch.Tensor, delta: int) -> torch.Tensor:
 def qk_metrics(
     q_second_moment: torch.Tensor,
     k_second_moment: torch.Tensor,
-    inv_freq: torch.Tensor,
+    inv_freq: torch.Tensor | None,
     deltas: Iterable[int],
     *,
     rotate: bool = True,
@@ -86,9 +86,12 @@ def qk_metrics(
 
     ``q_second_moment`` holds one ``2x2`` moment per query head and frequency,
     ``k_second_moment`` one per key head. For MHA (equal head counts) this is
-    exactly the canonical ORBIT metric.
+    exactly the canonical ORBIT metric. ``inv_freq`` may be ``None`` only with
+    ``rotate=False``, for attention without RoPE.
     """
     check_reduction(reduction)
+    if rotate and inv_freq is None:
+        raise ValueError("rotary transport needs inv_freq; pass rotate=False without RoPE")
     s_q = q_second_moment.float()
     s_k = k_second_moment.float()
     if s_q.shape[1:] != s_k.shape[1:]:

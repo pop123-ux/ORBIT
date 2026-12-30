@@ -1,4 +1,4 @@
-# Adapting ORBIT to other RoPE models
+# Adapting ORBIT to external models
 
 ORBIT is intentionally **function-aware**: its update rule depends on what a parameter does in the model, not only on the tensor's shape. That is why a completely automatic "wrap any Transformer" adapter would be unsafe.
 
@@ -15,7 +15,7 @@ Those are architectural semantics. Two tensors can have identical shapes while i
 
 ## Generic adapter
 
-The package provides `OrbitAdapter` and `QKPairSpec` for external RoPE models whose attention modules expose separate `nn.Linear` query and key projections.
+The package provides `OrbitAdapter` and `QKPairSpec` for external models whose attention modules expose separate `nn.Linear` query and key projections. RoPE is the default and the canonical case; see [Non-RoPE architectures](#non-rope-architectures) for the rest.
 
 ```python
 from orbit import Orbit, OrbitAdapter, QKPairSpec
@@ -82,7 +82,7 @@ The adapter also preserves the distinction between the forward RoPE score, which
 
 ## Supported generic-adapter boundary
 
-The v0.1 generic adapter deliberately targets the geometry actually evaluated in the paper:
+For RoPE pairs, the v0.1 generic adapter deliberately targets the geometry actually evaluated in the paper:
 
 - separate `nn.Linear` Q and K projections;
 - ordinary multi-head attention, or grouped-query / multi-query attention with an explicit `n_kv_head` (see below);
@@ -112,6 +112,55 @@ QKPairSpec(
 The adapter assumes the contiguous grouping of `repeat_interleave` / Hugging Face `repeat_kv`: query head `h` reads key head `h // (n_head // n_kv_head)`. It then checks that the K projection is exactly `n_kv_head * head_dim` wide and that `n_head` is a multiple of `n_kv_head`. `n_kv_head=1` is multi-query attention. A model that interleaves its groups differently needs a native integration.
 
 Key statistics are collected once per key head from the K projection, and each key head's metric pools the metrics of its query group: `"mean"` by default, or `"sum"` for the total-logit pullback. [`METHOD.md`](METHOD.md#grouped-query-and-multi-query-attention) gives the formulas and the trade-off.
+
+## Non-RoPE architectures
+
+Attention with learned or sinusoidal positions added to the embeddings, or with no positional encoding, can use the adapter by declaring each pair:
+
+```python
+QKPairSpec(q_proj=attn.q_proj, k_proj=attn.k_proj, n_head=n_head, rope=False)
+```
+
+The model must provide:
+
+- separate `nn.Linear` Q and K projections with outputs shaped `[batch, time, width]`;
+- an even per-head dimension, and `n_kv_head` for GQA/MQA;
+- `rope=False` on the pair. The adapter cannot detect this: a pair without it is treated as RoPE;
+- every positional embedding table listed in `aux_decay_parameters`, together with the token embeddings:
+
+```python
+model = OrbitAdapter(
+    base_model,
+    pairs,
+    aux_decay_parameters=[base_model.token_embedding, base_model.position_embedding],
+)
+```
+
+Passing this argument replaces the automatic lookup, and an unlisted 2-D table gets the Muon matrix update.
+
+**What the metric is.** It is the opposite-side second moment in 2x2 blocks over adjacent head dimensions, with no rotary transport, so `deltas` has no effect and `orbit` behaves like `orbit_norope`.
+
+**When it is appropriate.** Use it to experiment with function-aware Q/K preconditioning on a model without RoPE. It is not the paper's method, and the paper's results do not carry over. Without RoPE nothing makes adjacent dimensions a pair, so the block structure is arbitrary. `variant="orbit_diag"` drops the within-pair coupling and does not depend on the pairing.
+
+It is not appropriate for relative-position methods that change the attention score (such as ALiBi or relative bias), which have not been tested, or for fused QKV or QK normalization.
+
+### Toy comparison
+
+[`examples/nonrope_compare.py`](../examples/nonrope_compare.py) trains a two-layer, width-64 model with learned positions to repeat 8 random tokens:
+
+```bash
+python examples/nonrope_compare.py --steps 200 --seeds 5
+```
+
+Measured on CPU (Intel Xeon 2.30GHz, 2 cores, Python 3.13, PyTorch 2.16), 200 steps, 5 seeds:
+
+| optimizer | held-out loss, mean [min, max] | median step |
+| --- | --- | --- |
+| `muon` | 0.0136 [0.0111, 0.0204] | 8.3 to 8.7 ms |
+| `orbit` | 0.0122 [0.0087, 0.0218] | 10.0 to 10.1 ms |
+| `orbit_diag` | 0.0139 [0.0080, 0.0238] | 10.9 to 11.1 ms |
+
+The loss differences are smaller than the spread between seeds, at 50 and 100 steps too: **this does not show that ORBIT is better or worse than Muon.** All three reach about 100% accuracy. Across runs of 50 to 200 steps, an `orbit` step took about 15% to 25% longer than a Muon step. Step times are for this toy scale only. The adapter's Q/K statistics take 2 KiB here. GPU peak memory is printed when CUDA is available and was not measured for this table.
 
 ## Gradient checkpointing
 

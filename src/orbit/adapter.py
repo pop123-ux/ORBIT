@@ -13,7 +13,7 @@ from orbit.geometry import check_reduction, kv_group_size, qk_metrics, transport
 
 @dataclass(frozen=True)
 class QKPairSpec:
-    """Describe one RoPE query/key projection pair in an external model.
+    """Describe one query/key projection pair in an external model.
 
     Separate Q/K linear projections with an even per-head dimension, in
     ordinary multi-head attention or in grouped-query / multi-query attention.
@@ -26,6 +26,14 @@ class QKPairSpec:
     head pools its group's metrics (``"mean"`` or ``"sum"``, see
     ``orbit.geometry``). Models that interleave groups differently need a
     native integration.
+
+    Pairs are treated as RoPE pairs unless ``rope=False`` is passed; the adapter
+    cannot detect this from the modules. With ``rope=False`` (learned or
+    sinusoidal positions added to the embeddings, or no positional encoding) the
+    metric is the opposite-side second moment with no rotary transport. It is
+    still kept in 2x2 blocks over adjacent head dimensions, so ``head_dim`` must
+    be even. Without RoPE that pairing has no architectural meaning: it is an
+    approximation, not the paper's method.
     """
 
     q_proj: nn.Linear
@@ -36,6 +44,7 @@ class QKPairSpec:
     name: str = ""
     n_kv_head: int | None = None
     kv_group_reduction: str = "mean"
+    rope: bool = True
 
     @property
     def kv_heads(self) -> int:
@@ -50,7 +59,11 @@ class QKPairSpec:
             raise ValueError("Q output width must be divisible by n_head")
         head_dim = self.q_proj.out_features // self.n_head
         if head_dim % 2:
-            raise ValueError("RoPE head_dim must be even")
+            raise ValueError("head_dim must be even: ORBIT metrics use 2x2 blocks")
+        if not isinstance(self.rope, bool):
+            raise TypeError("rope must be True or False")
+        if not self.rope and self.rope_base != 10_000.0:
+            raise ValueError("rope_base was set on a pair declared rope=False")
         if self.n_kv_head is None and self.q_proj.out_features != self.k_proj.out_features:
             raise ValueError(
                 "Q/K projection widths differ, which looks like GQA/MQA. ORBIT will not guess "
@@ -85,10 +98,13 @@ class _HookedQKStatistics(nn.Module):
         self._pending_q: torch.Tensor | None = None
         self._pending_k: torch.Tensor | None = None
 
-        inv_freq = 1.0 / (
-            float(spec.rope_base)
-            ** (torch.arange(0, self.head_dim, 2, dtype=torch.float32) / self.head_dim)
-        )
+        self.rope = spec.rope
+        inv_freq = None
+        if self.rope:
+            inv_freq = 1.0 / (
+                float(spec.rope_base)
+                ** (torch.arange(0, self.head_dim, 2, dtype=torch.float32) / self.head_dim)
+            )
         self.register_buffer("inv_freq", inv_freq, persistent=True)
         eye = torch.eye(2, dtype=torch.float32).view(1, 1, 2, 2)
         self.register_buffer(
@@ -181,7 +197,8 @@ class _HookedQKStatistics(nn.Module):
             self.orbit_k_second_moment,
             self.inv_freq,
             deltas,
-            rotate=rotate,
+            # Without RoPE there is nothing to transport, whatever the variant asks.
+            rotate=rotate and self.rope,
             eps=eps,
             reduction=self.kv_group_reduction,
         )
@@ -201,7 +218,7 @@ class _HookedQKStatistics(nn.Module):
 
 
 class OrbitAdapter(nn.Module):
-    """Wrap an external RoPE model with the explicit contract required by ORBIT.
+    """Wrap an external model with the explicit contract required by ORBIT.
 
     Function-aware optimizers need architectural semantics that cannot be inferred
     safely from tensor shapes alone: which matrices are Q/K partners, how heads map

@@ -126,7 +126,7 @@ optimizer.step()
 optimizer.zero_grad(set_to_none=True)
 ```
 
-## Adapting another RoPE model
+## Adapting another model
 
 ORBIT is function-aware, so it needs architectural information that cannot be inferred safely from shape alone: which matrices form Q/K pairs, how those outputs map to heads and RoPE frequency pairs, where the unrotated activations appear, and which 2-D parameters should stay on the auxiliary AdamW path.
 
@@ -151,6 +151,12 @@ optimizer = Orbit(model, lr=0.02, adamw_lr=3e-4, weight_decay=0.05)
 ```
 
 The generic adapter targets separate Q/K linear projections with ordinary multi-head attention, matching the architecture evaluated in the paper, and grouped-query / multi-query attention when the head mapping is stated with `n_kv_head` (see [`docs/ADAPTERS.md`](docs/ADAPTERS.md#grouped-query-and-multi-query-attention)). Fused QKV, unusual RoPE layouts, QK normalization, or other architecture-specific transformations should use a native integration or purpose-built adapter instead of a shape-only approximation. This explicit boundary is deliberate: extending function-aware optimization requires encoding the computation a parameter actually performs.
+
+Attention without RoPE (learned or sinusoidal positions, or none) works through the same adapter with `QKPairSpec(..., rope=False)`. RoPE remains the canonical focus: without it the metric has no rotary transport and is not the paper's method. Declare positional embedding tables in `aux_decay_parameters`; see [Non-RoPE architectures](docs/ADAPTERS.md#non-rope-architectures). A small demonstration:
+
+```bash
+python examples/nonrope_compare.py
+```
 
 See [`docs/ADAPTERS.md`](docs/ADAPTERS.md) for the integration contract, checkpointing notes, and research-extension guidance.
 
